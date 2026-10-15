@@ -13,11 +13,15 @@
 namespace numero2\CookieConsentBundle\Util;
 
 use Contao\FragmentTemplate;
+use Contao\ModuleModel;
 use Contao\PageModel;
 use Contao\StringUtil;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use numero2\CookieConsentBundle\TagModel;
+use Pdp\Domain;
+use Pdp\Rules;
+use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
 
@@ -50,15 +54,16 @@ class CookieConsentUtil {
      * @param string|int $tagId
      * @param bool $checkActive
      * @param array|null $aTag
+     * @param Contao\PageModel|null $page Overrides the page of the main request
      *
      * @return bool
      */
-    public function isTagAccepted( string|int $tagId, bool $checkActive=true, ?array &$aTag=null ): bool {
+    public function isTagAccepted( string|int $tagId, bool $checkActive=true, ?array &$aTag=null, ?PageModel $page=null ): bool {
 
         $tagId = intval($tagId);
 
         $request = $this->requestStack->getMainRequest();
-        $pageModel = $request->attributes->get('pageModel');
+        $pageModel = $page ?? $request->attributes->get('pageModel');
 
         if( !($pageModel instanceof PageModel) ) {
             return false;
@@ -111,12 +116,14 @@ class CookieConsentUtil {
     /**
      * Get all allowed tags for the current page in request grouped by groupId
      *
+     * @param Contao\PageModel|null $page Overrides the page of the main request, details must be loaded
+     *
      * @return array
      */
-    public function getAllowedTags(): array {
+    public function getAllowedTags( ?PageModel $page=null ): array {
 
         $request = $this->requestStack->getMainRequest();
-        $pageModel = $request->attributes->get('pageModel');
+        $pageModel = $page ?? $request->attributes->get('pageModel');
 
         if( !($pageModel instanceof PageModel) ) {
             return [];
@@ -155,7 +162,7 @@ class CookieConsentUtil {
                 }
 
                 // skip if cookie needed but not cookie_accepted
-                if( $tag->enable_on_cookie_accept && !$this->isTagAccepted($tag->id) ) {
+                if( $tag->enable_on_cookie_accept && !$this->isTagAccepted($tag->id, page: $pageModel) ) {
                     continue;
                 }
 
@@ -173,6 +180,150 @@ class CookieConsentUtil {
         }
 
         return $tagsAllowed;
+    }
+
+
+    /**
+     * Renders all allowed tags for the current page in request. Instead of
+     * adding them to the document the markup is returned, keyed by tag id and
+     * split by the section configured in the tag.
+     *
+     * @param Contao\PageModel|null $page Overrides the page of the main request, details must be loaded
+     *
+     * @return array{head: array<int, string>, body: array<int, string>, ids: int[]}
+     */
+    public function renderAllowedTags( ?PageModel $page=null ): array {
+
+        $rendered = ['head' => [], 'body' => [], 'ids' => []];
+
+        foreach( $this->getAllowedTags($page) as $pid => $tags ) {
+
+            $rendered['ids'][] = (int) $pid;
+
+            foreach( $tags as $tag ) {
+
+                $rendered['ids'][] = (int) $tag['id'];
+
+                if( in_array($tag['type'], ['session', 'content_module_element']) ) {
+                    continue;
+                }
+
+                $template = new FragmentTemplate($tag['customTpl']?:'cc_tag/'.$tag['type']);
+
+                $template->tag = $tag;
+                $template->inline = true;
+
+                $section = ($tag['section'] ?? '') === 'head' ? 'head' : 'body';
+
+                $rendered[$section][(int) $tag['id']] = $template->parse();
+            }
+        }
+
+        return $rendered;
+    }
+
+
+    /**
+     * Returns the ids of the groups accepted in the submitted consent form,
+     * or [0] if none was chosen
+     *
+     * @param Symfony\Component\HttpFoundation\Request $request
+     *
+     * @return int[]
+     */
+    public function getAcceptedGroupsFromRequest( Request $request ): array {
+
+        $oTags = TagModel::findBy(['type=?'], ['group'], ['order'=>'sorting ASC']);
+
+        $aTagIds = [];
+
+        if( $oTags ) {
+            $aTagIds = array_map(\intval(...), $oTags->fetchEach('id'));
+        }
+
+        $accepted = [];
+        foreach( $request->request->keys() as $value ) {
+
+            if( strpos((string) $value, 'cookie_') === 0 ) {
+
+                $val = intval(str_replace('cookie_', '', $value));
+
+                if( $val && \in_array($val, $aTagIds, true) ) {
+                    $accepted[] = $val;
+                }
+            }
+        }
+
+        if( empty($accepted) ) {
+            $accepted[] = 0;
+        }
+
+        return $accepted;
+    }
+
+
+    /**
+     * Creates the cookie storing the given consent decision
+     *
+     * @param Contao\ModuleModel $module
+     * @param array $accepted
+     * @param Symfony\Component\HttpFoundation\Request $request
+     * @param Contao\PageModel|null $page Overrides the page of the main request
+     *
+     * @return Symfony\Component\HttpFoundation\Cookie
+     */
+    public function createConsentCookie( ModuleModel $module, array $accepted, Request $request, ?PageModel $page=null ): Cookie {
+
+        $page ??= $this->requestStack->getMainRequest()?->attributes->get('pageModel');
+
+        $iCookieExpires = strtotime('+7 days');
+
+        $aCookieConfig = StringUtil::deserialize($module->cc_cookie_lifetime, true);
+        if( !empty($aCookieConfig['value']) && !empty($aCookieConfig['unit']) ) {
+            $iCookieExpires = strtotime('+'.(int)$aCookieConfig['value'].' '.$aCookieConfig['unit']);
+        }
+
+        $sDomain = null;
+
+        // set cookies for all subdomains
+        if( !empty($module->cc_accept_subdomains) ) {
+
+            $rootPage = $page instanceof PageModel ? PageModel::findById($page->rootId) : null;
+
+            $sDomain = $rootPage?->dns?:$request->getHttpHost();
+            $sDomain = $this->getRegisterableDomain($sDomain);
+        }
+
+        // store decision in cookie with SameSite=Lax, only flag it secure on https
+        // as browsers would discard a secure cookie sent over plain http
+        return new Cookie(
+            'cc_cookies',
+            implode('-', $accepted),
+            $iCookieExpires,
+            '/',
+            $sDomain,
+            $request->isSecure(), // secure
+            true, // httpOnly
+            false, // raw
+            'lax' // sameSite
+        );
+    }
+
+
+    /**
+     * Resolve the registerable domain
+     *
+     * @param string $domain
+     *
+     * @return string|null
+     */
+    public function getRegisterableDomain( string $domain ): ?string {
+
+        $publicSuffixList = Rules::fromPath(__DIR__ . '/../../assets/publicsuffix/public_suffix_list.dat');
+
+        $result = $publicSuffixList->resolve(Domain::fromIDNA2008($domain));
+
+        return $result->registrableDomain()?->toString();
     }
 
 

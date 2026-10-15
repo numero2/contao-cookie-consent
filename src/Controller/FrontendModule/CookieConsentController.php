@@ -22,9 +22,6 @@ use Contao\PageModel;
 use Contao\StringUtil;
 use numero2\CookieConsentBundle\TagModel;
 use numero2\CookieConsentBundle\Util\CookieConsentUtil;
-use Pdp\Domain;
-use Pdp\Rules;
-use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -191,64 +188,10 @@ class CookieConsentController extends AbstractFrontendModuleController {
 
         if( $request->request->get('FORM_SUBMIT') === $formSubmit ) {
 
-            $oTags = NULL;
-            $oTags = TagModel::findBy(['type=?'], ['group'], ['order'=>'sorting ASC']);
-
-            $aTagIds = [];
-
-            if( $oTags ) {
-                $aTagIds = array_map(\intval(...), $oTags->fetchEach('id'));
-            }
-
-            $accepted = [];
-            foreach( array_keys($_POST) as $value) {
-
-                if( strpos($value, 'cookie_') === 0 ) {
-
-                    $val = intval(str_replace('cookie_', '', $value));
-
-                    if( $val && \in_array($val, $aTagIds, true) ) {
-                        $accepted[] = $val;
-                    }
-                }
-            }
-            if( empty($accepted) ) {
-                $accepted[] = 0;
-            }
-
-            $iCookieExpires = strtotime('+7 days');
-
-            $aCookieConfig = StringUtil::deserialize($model->cc_cookie_lifetime, true);
-            if( !empty($aCookieConfig['value']) && !empty($aCookieConfig['unit']) ) {
-                $iCookieExpires = strtotime('+'.(int)$aCookieConfig['value'].' '.$aCookieConfig['unit']);
-            }
-
-            $sDomain = null;
-
-            // set cookies for all subdomains
-            if( !empty($model->cc_accept_subdomains) ) {
-
-                $rootPage = PageModel::findById($page->rootId);
-
-                $sDomain = $rootPage->dns?:$request->getHttpHost();
-                $sDomain = $this->getRegisterableDomain($sDomain);
-            }
+            $accepted = $this->cookieConsentUtil->getAcceptedGroupsFromRequest($request);
 
             $response = new RedirectResponse($href);
-
-            // store decision in cookie with SameSite=Lax, only flag it secure on https
-            // as browsers would discard a secure cookie sent over plain http
-            $response->headers->setCookie(new Cookie(
-                'cc_cookies',
-                implode('-', $accepted),
-                $iCookieExpires,
-                '/',
-                $sDomain,
-                $request->isSecure(), // secure
-                true, // httpOnly
-                false, // raw
-                'lax' // sameSite
-            ));
+            $response->headers->setCookie($this->cookieConsentUtil->createConsentCookie($model, $accepted, $request, $page));
 
             throw new ResponseException($response);
         }
@@ -269,8 +212,8 @@ class CookieConsentController extends AbstractFrontendModuleController {
             return false;
         }
 
-        // check if forced to show up
-        if( $request->query->get('_ccscb') ) {
+        // check if forced to show up, either by parameter or by a request attribute set by a caller
+        if( $request->query->get('_ccscb') || $this->isForcedByAttribute($request) ) {
             return true;
         }
 
@@ -300,6 +243,24 @@ class CookieConsentController extends AbstractFrontendModuleController {
 
 
     /**
+     * Checks if showing the module was forced through the _cc_force_show
+     * request attribute on the given or the main request
+     *
+     * @param Symfony\Component\HttpFoundation\Request $request
+     *
+     * @return boolean
+     */
+    protected function isForcedByAttribute( Request $request ): bool {
+
+        if( $request->attributes->getBoolean('_cc_force_show') ) {
+            return true;
+        }
+
+        return (bool) $this->container->get('request_stack')->getMainRequest()?->attributes->getBoolean('_cc_force_show');
+    }
+
+
+    /**
      * Check if a field is in the given palette
      *
      * @param string $field
@@ -310,22 +271,5 @@ class CookieConsentController extends AbstractFrontendModuleController {
     protected function isFieldInPalette( string $field, string $palette ): bool {
 
         return (bool) preg_match("/,$field(;|,|$)/", $palette);
-    }
-
-
-    /**
-     * Resolve the registerable domain
-     *
-     * @param string $domain
-     *
-     * @return string|null
-     */
-    protected function getRegisterableDomain( string $domain ): ?string {
-
-        $publicSuffixList = Rules::fromPath(__DIR__ . '/../../../assets/publicsuffix/public_suffix_list.dat');
-
-        $result = $publicSuffixList->resolve(Domain::fromIDNA2008($domain));
-
-        return $result->registrableDomain()?->toString();
     }
 }

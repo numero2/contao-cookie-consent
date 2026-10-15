@@ -141,33 +141,15 @@ class TagListener {
      */
     private function generateScripts(): void {
 
-        $tagsRendered = [];
-        $tagGroups = $this->cookieConsentUtil->getAllowedTags();
-        $ids = [];
+        $rendered = $this->cookieConsentUtil->renderAllowedTags();
+        $ids = $rendered['ids'];
 
-        if( $tagGroups && count($tagGroups) ) {
-
-            // render script tags
-            foreach( $tagGroups as $pid => $tags ) {
-
-                $ids[] = $pid;
-
-                foreach( $tags as $key => $tag ) {
-
-                    $ids[] = $tag['id'];
-
-                    if( in_array($tag['type'], ['session', 'content_module_element']) ) {
-                        continue;
-                    }
-
-                    $template = new FragmentTemplate($tag['customTpl']?:'cc_tag/'.$tag['type']);
-
-                    $template->tag = $tag;
-
-                    $tagsRendered[] = $template->parse();
-                }
-            }
+        // same as {% add to head %} in cc_tag/_base would do
+        foreach( $rendered['head'] as $html ) {
+            $GLOBALS['TL_HEAD'][] = $html;
         }
+
+        $tagsRendered = array_values($rendered['body']);
 
         // make sure we don't index the page if we force showing the consent
         if( $this->requestStack->getMainRequest()?->query->get('_ccscb') ) {

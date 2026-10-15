@@ -1,4 +1,5 @@
-{% if tag.section == 'head' %}
+{# inline: render the wrapper in place instead of adding it to the head, used by CookieConsentUtil::renderAllowedTags() #}
+{% if tag.section == 'head' and not (inline|default(false)) %}
 
     {% add to head %}
         {{ block('wrapper') }}
