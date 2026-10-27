@@ -629,7 +629,9 @@ class TagListener {
             // increase sorting to be higher as group with root sorting if needed
             $this->connection->executeStatement(
                 "UPDATE $t SET sorting=sorting+:sorting WHERE type!=:type AND pid in (
-                    SELECT DISTINCT pid FROM $t WHERE type!=:type AND sorting<=:sorting
+                    SELECT pid FROM (
+                        SELECT DISTINCT pid FROM $t WHERE type!=:type AND sorting<=:sorting
+                    ) AS tmp
                 )"
             ,   ['type'=>'group', 'sorting'=>2*count($roots)]
             );
