@@ -48,6 +48,13 @@ class ModuleListener {
      */
     private TranslatorInterface $translator;
 
+    /**
+     * Label callbacks that were registered before this listener, keyed by table
+     *
+     * @var array<string, array|callable|null>
+     */
+    private array $previousLabelCallbacks = [];
+
 
     public function __construct( RequestStack $requestStack, ScopeMatcher $scopeMatcher, Connection $connection, TranslatorInterface $translator ) {
 
@@ -120,11 +127,18 @@ class ModuleListener {
     #[AsCallback(table: 'tl_content', target: 'config.onload')]
     public function prependTagVisibilityLabelCallback( DataContainer $dc ): void {
 
-        array_unshift(
-            $GLOBALS['TL_DCA'][$dc->table]['list']['label']['label_callback']
-        ,   'numero2_cookie_consent.listener.data_container.module'
+        // the onload callback can run more than once per request
+        if( array_key_exists($dc->table, $this->previousLabelCallbacks) ) {
+            return;
+        }
+
+        // store the previous callback here, as other extensions may decorate the label_callback afterwards (e.g. with a closure)
+        $this->previousLabelCallbacks[$dc->table] = $GLOBALS['TL_DCA'][$dc->table]['list']['label']['label_callback'] ?? null;
+
+        $GLOBALS['TL_DCA'][$dc->table]['list']['label']['label_callback'] = [
+            'numero2_cookie_consent.listener.data_container.module'
         ,   'appendTagVisibilityToTypeLabel'
-        );
+        ];
     }
 
 
@@ -140,13 +154,16 @@ class ModuleListener {
      */
     public function appendTagVisibilityToTypeLabel( array $arrRow, string $label, DataContainer $dc, array $labels ): array|RecordLabel {
 
-        $t = $dc->table;
-        $labelConfig = &$GLOBALS['TL_DCA'][$t]['list']['label'];
+        $previousCallback = $this->previousLabelCallbacks[$dc->table] ?? null;
 
-        // execute previous child record callbacks
-        if( count($labelConfig['label_callback']) > 2 ) {
+        // execute previous label callbacks
+        if( $previousCallback !== null ) {
 
-            $labels = System::importStatic($labelConfig['label_callback'][2])->{$labelConfig['label_callback'][3]}($arrRow, $label, $dc, $labels);
+            if( is_array($previousCallback) ) {
+                $labels = System::importStatic($previousCallback[0])->{$previousCallback[1]}($arrRow, $label, $dc, $labels);
+            } else if( is_callable($previousCallback) ) {
+                $labels = $previousCallback($arrRow, $label, $dc, $labels);
+            }
 
             if( !is_array($labels) && !($labels instanceof RecordLabel) ) {
                 $labels = [$labels];
